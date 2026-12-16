@@ -88,14 +88,34 @@ include_keywords:
 
 # Substring match anywhere in the post text -> post is dropped.
 exclude_keywords:
+  - internship
+# Job-seeker self-descriptions (regex, case-insensitive, applied to the post text).
+# These replace the blunt substrings "looking for job" / "looking for opportunities",
+# which also fired on hiring posts ("...if you are looking for job change").
+exclude_regex:
+  - '\bi(?: am|''m)\s+(?:currently\s+|actively\s+)?(?:looking for|seeking|exploring)\s+(?:a\s+)?(?:new\s+)?(?:job|opportunit|role|position|career)'
+  - '\bopen to (?:work|new opportunit)'
+  - '\bi(?: am|''m) (?:excited|keen|eager|ready) to (?:explore|find|take)'
+  - '\bfeel free to (?:connect|reach out)(?: with| to) me\b'
+# Terms that must START a word but may continue ("#W2Contract", "C2C/W2"
+# match; "PVW2", a job code, does not - it was dropped as a W2 contract on
+# 2026-11-17).
+exclude_word_start:
   - c2c
   - w2
   - h1b
-  - job seeker
-  - looking for job
-  - looking for opportunities
+# Whole-word matches only: plain "intern" as a substring also hit
+# "international team" and "Internal Interview" and dropped real Indian jobs
+# (found by auditing dropped_*.csv on 2026-11-12). "job seeker" (singular) is a
+# person describing themselves; "Hello Job Seekers!" is a recruiter's post
+# and must not be dropped.
+exclude_whole_words:
   - intern
-  - internship
+  - interns
+  - job seeker
+  - ead
+  - usc
+  - cpt
 # Countries outside India - a post mentioning one of these is dropped UNLESS
 # it's explicitly WFH/remote-from-India (bare "remote" alone does NOT
 # qualify - that's the word that let Canada/Pakistan/Singapore posts slip
@@ -143,6 +163,26 @@ foreign_country_signals:
   - germany
   - europe
   - emea
+  - us only
+  - us-based
+  - us based
+  - frankfurt
+  - munich
+  - hamburg
+  - amsterdam
+  - paris
+  - madrid
+  - barcelona
+  - lisbon
+  - zurich
+  - vienna
+  - warsaw
+  - prague
+  - stockholm
+  - copenhagen
+  - toronto
+  - vancouver
+  - montreal
   - berlin
   - australia
   - sydney
@@ -155,37 +195,26 @@ foreign_country_signals:
   - hungary
   - budapest
   - poland
-  - warsaw
   - netherlands
-  - amsterdam
   - france
-  - paris
   - spain
-  - madrid
   - italy
   - switzerland
-  - zurich
   - sweden
-  - stockholm
   - norway
   - denmark
-  - copenhagen
   - finland
   - belgium
   - brussels
   - austria
-  - vienna
   - portugal
-  - lisbon
   - romania
   - bucharest
   - ukraine
   - czech
-  - prague
   - brazil
   - mexico
   - latam
-  - emea
   - japan
   - tokyo
   - china
@@ -294,6 +323,34 @@ exclude_role_prefixes:
   - trainee
   - fresher
   - internship
+
+# Words that mark a non-engineering role ANYWHERE in the title. Unlike
+# exclude_role_keywords these are not overridden by role_keep_keywords, so
+# "AGENTIC AI TUTORS" is dropped even though it contains "AI". Added after
+# auditing scan_10-37PM (tutor / trainer / curriculum / sales / manager roles).
+exclude_role_words:
+  - tutor
+  - tutors
+  - trainer
+  - trainers
+  - curriculum
+  - sales
+  - recruiter
+  - recruiters
+  - product manager
+  - project manager
+  - program manager
+  - fresher
+  - freshers
+  - junior
+  - trainee
+  - trainees
+  - hcm
+  - oracle fusion
+  - oracle hcm
+  - servicenow
+  - workday
+  - co-op
 
 # Location filtering is now handled in code (classify.py's STATE_PATTERNS +
 # foreign_country_signals above), covering all Indian states/UTs plus the

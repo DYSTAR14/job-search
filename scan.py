@@ -3,7 +3,7 @@
 Runs every query in config.yaml against LinkedIn post/content search,
 filters and scores the results with classify.py, skips anything already
 reported in seen.json, and writes a timestamped CSV + Markdown summary to
-output/.
+output/<year>/<MM-Month>/<DD-MM-YYYY>/.
 """
 
 import argparse
@@ -24,6 +24,18 @@ SEEN_PATH = BASE_DIR / "seen.json"
 REPORTED_PATH = BASE_DIR / "reported.json"
 OUTPUT_DIR = BASE_DIR / "output"
 LOG_DIR = BASE_DIR / "logs"
+
+# Fixed English names, so the folder name never depends on the OS language.
+MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+def output_day_dir(day):
+    """output/<YYYY>/<MM>-<MonthName>/<DD-MM-YYYY>, e.g.
+    output/2026/10-October/02-10-2026 - a year, then a month, then the day."""
+    return OUTPUT_DIR / f"{day.year}" / f"{day.month:02d}-{MONTH_NAMES[day.month - 1]}" / day.strftime("%d-%m-%Y")
 
 
 def setup_logging():
@@ -47,7 +59,7 @@ def setup_logging():
 
 CSV_COLUMNS = [
     "source", "company", "role", "location", "state_region", "experience",
-    "ctc", "notice_period", "work_mode", "job_type", "remote_restriction",
+    "ctc", "notice_period", "work_mode", "job_type", "remote_restriction", "check",
     "email", "phone", "apply_url", "apply_type", "other_links", "how_to_apply",
     "apply_instruction", "age", "post_url", "score", "description",
 ]
@@ -82,7 +94,7 @@ def save_reported(reported):
         json.dump(reported, f, indent=2)
 
 
-def drop_recently_reported(posts, reported, window_days):
+def drop_recently_reported(posts, reported, window_days, dropped=None):
     """seen.json stops us re-scraping the same exact post; this stops the
     same JOB OPENING resurfacing in the output day after day just because a
     different person reposted it (different content hash, same opening -
@@ -96,6 +108,9 @@ def drop_recently_reported(posts, reported, window_days):
         if last_seen:
             days_since = (now - datetime.fromisoformat(last_seen)).days
             if days_since < window_days:
+                if dropped is not None:
+                    dropped.append(classify.audit_row(
+                        "already_reported", f"shown {last_seen[:10]}", p.get("post_url"), p.get("description")))
                 continue
         reported[sig] = now.isoformat()
         fresh.append(p)
@@ -166,9 +181,10 @@ def md_other_links(post):
 
 def write_outputs(posts, warnings, window_hours):
     now = datetime.now()
-    # One folder per day (DD-MM-YYYY) so runs are easy to browse by date;
-    # filenames only need the time since the folder already carries the date.
-    day_dir = OUTPUT_DIR / now.strftime("%d-%m-%Y")
+    # One folder per day, grouped by year and month, so runs are easy to
+    # browse by date; filenames only need the time since the folder already
+    # carries the date.
+    day_dir = output_day_dir(now)
     day_dir.mkdir(parents=True, exist_ok=True)
     # 12-hour clock with AM/PM (no colon - stays filename-safe on Windows)
     # so filenames read at a glance, e.g. scan_02-29PM.csv.
@@ -196,6 +212,7 @@ def write_outputs(posts, warnings, window_hours):
                 "work_mode": p.get("work_mode", ""),
                 "job_type": p.get("job_type", ""),
                 "remote_restriction": p.get("remote_restriction", ""),
+                "check": p.get("check", ""),
                 "email": p.get("email", ""),
                 "phone": ", ".join(p.get("phones", [])),
                 "apply_url": p.get("apply_url", ""),
@@ -216,10 +233,13 @@ def write_outputs(posts, warnings, window_hours):
     # inline on the single entry instead (see "Also relevant to" below).
     by_region = {}
     for p in ranked:
-        primary = (p.get("locations") or ["Other"])[0]
+        # posts the filters are not sure about get their own section, last
+        primary = "Check first" if p.get("check") else (p.get("locations") or ["Other"])[0]
         by_region.setdefault(primary, []).append(p)
 
     def region_sort_key(region):
+        if region == "Check first":
+            return (2, region)
         try:
             return (0, classify.STATE_ORDER.index(region))
         except ValueError:
@@ -245,16 +265,24 @@ def write_outputs(posts, warnings, window_hours):
                 if p.get("company_inferred"):
                     company += " (from email)"
                 f.write(f"### {i}. {p.get('role', '?')} — {company} (score {p.get('score', 0)})\n")
+                if p.get("check"):
+                    f.write(f"- **Not certain:** ⚠️ {p['check']}\n")
                 f.write(f"- **Apply:** {md_apply_line(p)}\n")
                 if p.get("apply_instruction"):
                     f.write(f"- **How to apply (from post):** {p['apply_instruction']}\n")
                 if p.get("post_url"):
                     f.write(f"- **Post link:** {p['post_url']}\n")
+                else:
+                    who = p.get("posted_by")
+                    f.write(
+                        "- **Post link:** none captured — search LinkedIn for this post"
+                        + (f" by {who}" if who else "") + "\n"
+                    )
                 location = p.get("location")
                 if not location:
                     location = ", ".join((p.get("locations") or [])[:1]) + " (inferred from post text)"
                 f.write(f"- **Location:** {location}\n")
-                other_regions = (p.get("locations") or [])[1:]
+                other_regions = (p.get("locations") or [])[0 if region == "Check first" else 1:]
                 if other_regions:
                     f.write(f"- **Also relevant to:** {', '.join(other_regions)}\n")
                 f.write(f"- **Experience:** {p.get('experience') or '—'}\n")
@@ -265,11 +293,17 @@ def write_outputs(posts, warnings, window_hours):
                 ]
                 if details:
                     f.write(f"- **Details:** {'  ·  '.join(details)}\n")
+                if not p.get("overseas_remote") and p.get("remote_restriction"):
+                    f.write(
+                        f"- **Check before applying:** ⚠️ post says \"{p['remote_restriction']}\" "
+                        "(possible foreign employer or time-zone requirement)\n"
+                    )
                 if p.get("overseas_remote"):
                     note = p.get("remote_restriction")
                     f.write(
                         "- **Overseas remote job:** "
-                        + (f"⚠️ check eligibility — post says \"{note}\"" if note else "no residency or work-authorization wording found")
+                        + (f"⚠️ check eligibility — post says \"{note}\"" if note
+                           else "the post states no residency or work-authorization limit, but confirm you can work for a foreign employer before applying")
                         + "\n"
                     )
                 f.write(f"- **Posted:** {age_to_str(p.get('age')) or '—'} ago\n")
@@ -281,6 +315,19 @@ def write_outputs(posts, warnings, window_hours):
                 f.write("\n")
 
     return csv_path, md_path
+
+
+def write_dropped(dropped, md_path):
+    """dropped_<time>.csv next to the report: every post the filters removed
+    (before de-duplication), with the reason - for auditing the filters."""
+    if not dropped:
+        return
+    path = md_path.with_name(md_path.name.replace("scan_", "dropped_", 1)).with_suffix(".csv")
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=["reason", "detail", "post_url", "text"])
+        writer.writeheader()
+        writer.writerows(sorted(dropped, key=lambda d: d["reason"]))
+    logging.info("Wrote %s (%d dropped posts)", path, len(dropped))
 
 
 def main():
@@ -302,7 +349,8 @@ def main():
     seen = load_seen()
     queries = config.get("queries", [])
     raw_posts, warnings = scanner.scan(queries, args.window, set(seen.keys()))
-    processed = classify.process_posts(raw_posts, config)
+    dropped = []
+    processed = classify.process_posts(raw_posts, config, dropped=dropped)
 
     now_iso = datetime.now().isoformat()
     for p in processed:
@@ -316,7 +364,7 @@ def main():
     reported = load_reported()
     dedup_window_days = config.get("dedup_window_days", 7)
     before_count = len(processed)
-    processed = drop_recently_reported(processed, reported, dedup_window_days)
+    processed = drop_recently_reported(processed, reported, dedup_window_days, dropped)
     save_reported(reported)
     if before_count != len(processed):
         logging.info(
@@ -331,6 +379,7 @@ def main():
     csv_path, md_path = write_outputs(processed, warnings, args.window)
     logging.info("Wrote %s", csv_path)
     logging.info("Wrote %s", md_path)
+    write_dropped(dropped, md_path)
     if warnings:
         logging.info("Warnings:")
         for w in warnings:

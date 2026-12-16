@@ -165,13 +165,27 @@ def extract_post(container):
     except Exception:
         pass
 
-    # No post permalink/URN is exposed in the markup (see module docstring).
-    # post_url defaults to the company page or author profile, not the post
-    # itself - the caller may overwrite this with a real permalink captured
-    # via capture_post_permalink() below, when that's enabled and succeeds.
-    # The dedup key is a content hash of this link plus a text prefix, since
-    # it's the closest thing to a stable identity we have.
-    post_url = company_href or author_href
+    # Posts made in a LinkedIn GROUP carry no author/company link, but their
+    # anchors point at the post itself ("...groups/<id>/?q=highlightedFeedForGroups
+    # &highlightedUpdateUrn=urn:li:activity:<id>") - found by probing live cards
+    # on 2026-11-17 (9 of 30 cards, and exactly the ones with no other link).
+    group_href = None
+    try:
+        for link in container.query_selector_all('a[href*="highlightedUpdateUrn"]'):
+            href = link.get_attribute("href") or ""
+            if "urn%3Ali%3Aactivity" in href or "urn:li:activity" in href:
+                group_href = href
+                break
+    except Exception:
+        pass
+
+    # Ordinary posts expose no permalink/URN in the markup (see module
+    # docstring): post_url defaults to the company page or author profile, and
+    # the caller may overwrite it with a real permalink captured via
+    # capture_post_permalink() below. The dedup key is a content hash of the
+    # company/author link plus a text prefix - deliberately NOT including
+    # group_href, so keys already stored in seen.json stay valid.
+    post_url = group_href or company_href or author_href
     dedupe_basis = f"{company_href or author_href or ''}|{body[:200]}"
     urn = hashlib.sha1(dedupe_basis.encode("utf-8")).hexdigest()[:16]
 
@@ -462,6 +476,7 @@ class LinkedInScanner:
                                 # went to posts that were then dropped anyway.
                                 wants_capture = (
                                     self.capture_post_links and not has_email and under_cap
+                                    and not classify.is_permalink(post["post_url"])  # group posts already have one
                                     and self._would_survive(post)
                                 )
                                 if wants_capture:

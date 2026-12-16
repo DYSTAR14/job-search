@@ -34,9 +34,11 @@ it, never share it.
 .venv\Scripts\python scan.py --window 12  # override the lookback window
 ```
 
-Output lands in `output/<DD-MM-YYYY>/scan_<hh-mmAM/PM>.csv` and `.md` (e.g.
-`scan_02-29PM.csv`) — one dated folder per day, one file pair per run, named
-so the time is readable at a glance. Send both here and I'll rank the
+Output lands in `output/<YYYY>/<MM>-<Month>/<DD-MM-YYYY>/scan_<hh-mmAM/PM>.csv`
+and `.md` (e.g. `output/2026/10-October/02-10-2026/scan_02-29PM.csv`) — a
+year folder, a month folder, then one dated folder per day with one file pair
+per run, named so the time is readable at a glance. Each run also writes
+`dropped_<hh-mmAM/PM>.csv` beside them: every post the filters removed and why. Send both here and I'll rank the
 results and draft outreach.
 
 ## Scheduling
@@ -84,6 +86,7 @@ Everything that affects what gets kept is in `config.yaml`:
 - `pacing` — scroll/query delays; dynamic scroll depth (`max_scroll_steps` ceiling, `yield_window`, `run_scroll_budget`)
 - `deep_queries` — per-query override: scroll until results run out (`max_scroll_steps`, `max_posts`)
 - `allow_foreign_remote` — also keep foreign remote jobs (shown as "Remote (International)", with an eligibility note); foreign on-site/hybrid stay dropped
+- `exclude_whole_words` / `exclude_role_words` — whole-word keyword exclusions (e.g. `intern`) and non-engineering role words (tutor, trainer, sales, product/project manager) that drop a post even when the title contains "AI"
 
 Role, company, experience and location are extracted with regex, not fixed
 fields — many recruiter posts are templated ("Role:", "Exp:", "Location:")
@@ -93,3 +96,35 @@ with blanks. That's expected; the post URL is always there to check by hand.
 ## Apply-link analysis
 
 Posts without an email usually apply through a link (mostly `lnkd.in` shorteners). `links.py` extracts every URL from each surviving post, resolves shorteners to their real destination (shortener hosts only, logged-out, cached in `link_cache.json`, capped by `max_link_resolutions_per_run`), and classifies each as application form / company ATS / LinkedIn job / careers page / job board / community channel / aggregator. The `.md` shows the best apply link with its type, lists the other links tagged by kind, and flags posts whose only links are Telegram/WhatsApp/aggregator pages. The CSV gains `apply_url`, `apply_type` and `other_links`. Set `resolve_links: false` in `config.yaml` to skip all network lookups.
+
+## How titles are read, and uncertain posts
+
+Titles are read by grammar (`titles.py`), not by how a recruiter phrases the post:
+
+- **Where:** the `Role:` line, else the line after the first "hiring" (a line that
+  is only hashtags is skipped).
+- **What:** a headline is a run of short labels (`Hiring | Java Developer (React) | Pune | 5+ Yrs`).
+  The title is its job-noun phrase (developer, engineer, architect, ...). Technology
+  joined to it by a bracket, dash, comma or "with" stays (`(React)`, `- Agentic AI`,
+  `with Node.js`). Places, years, work terms, company tags and hiring words are
+  dropped from the title; the report shows them in their own columns.
+- **Not a headline:** prose (sentence words before the title), a comma list of
+  skills or cities, or a single bare noun ("Developers").
+- **Filters:** the stack and role-word filters read the title and the short labels
+  of its headline (so `| FRESHERS WELCOME` counts), but only when the post states
+  its title. A title guessed from the post body may be one of several roles listed.
+
+When the filters are not sure - the title had to be read from the post body, the
+post has few job-ad details, or its location is not a recognised Indian place - the
+post is listed under **Check first** at the end of the `.md` (CSV column `check`)
+with the reason.
+
+Do not add a special case for a single odd post. Change the code only when a
+mistake keeps recurring, or shows a missing job noun, sentence word or separator,
+and add the case to the `Headline` table in `tests/test_classify.py`.
+
+## Tests
+
+`python -m unittest discover tests` checks the filters and extraction against every
+wrong result found so far. Run it after any change to `classify.py` or `config.yaml`;
+add the new case to the test file before fixing it.

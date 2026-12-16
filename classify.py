@@ -2,30 +2,31 @@
 
 Posts come in as one raw text blob per card (author line, headline, relative
 timestamp and post body all mixed together, exactly as LinkedIn renders it).
-Two extraction tiers are used, in order:
-
-1. Labeled lines ("Role: Java Developer", "Exp: 4-7 yrs") - common in
-   agency/bulk-recruiter posts that are templated and copy-pasted across
-   many listings. High confidence.
-2. Freeform regex anchored on "hiring" - fallback for narrative-style posts.
-   Lower confidence, but better than dropping the post entirely.
+Fields are read from labeled lines first ("Role: Java Developer", "Exp: 4-7
+yrs"). The job title comes from the "Role:" line or the headline after
+"hiring", read by grammar (titles.headline_title), else from the best job-noun
+phrase in the post, and then the post is flagged for checking.
 """
 
+import hashlib
 import html
 import logging
 import re
 import unicodedata
 from collections import Counter
 
+import titles
+
 # "s?" throughout: recruiters commonly use plural labels ("Locations:",
 # "Roles:") especially when listing multiple options on one line.
 LABEL_LINE_PATTERNS = {
-    "role": r"(?:roles?|positions?|titles?|designations?)\s*[:\-]\s*(.+)",
+    "role": r"(?:job\s+)?(?:roles?|positions?|titles?|designations?)\s*[:\-]\s*(.+)",
     "experience": r"(?:(?:total|overall|minimum|min\.?|required|work|professional)\s+)?(?:exp(?:erience)?s?(?:\s+required)?)\s*[:\-]\s*(.+)",
     # "Total Experience: 8 Years / Relevant Experience: 5 Years" - the relevant
     # figure is what the role needs, so it is preferred (see extract_labeled_fields)
     "experience_relevant": r"(?:relevant|rel\.?)\s+exp(?:erience)?s?\s*[:\-]\s*(.+)",
     "location": r"(?:locations?|loc)\s*[:\-]\s*(.+)",
+    "company": r"(?:company(?:\s+name)?|organi[sz]ation|employer)\s*[:\-]\s*(.+)",
     "notice_period": r"notice\s*periods?\s*[:\-]\s*(.+)",
 }
 
@@ -78,15 +79,6 @@ def company_from_email(email):
         return None
     return name.replace("-", " ").title() or None
 
-# "Position:"/"Role:" sometimes means employment type, not job title
-# (confirmed: a real post used "Position: Full-Time" while the actual title
-# was written as markdown emphasis elsewhere, not a labeled line at all).
-NON_ROLE_LABEL_VALUES = {
-    "full-time", "full time", "part-time", "part time", "contract",
-    "permanent", "remote", "onsite", "on-site", "hybrid", "immediate",
-    "urgent", "wfo", "wfh",
-}
-
 # Anchors on the first "hiring" and takes the rest of that line, rather than
 # a fixed allowed-character class - headlines commonly use "|" as a visual
 # separator ("We're Hiring | Senior Backend Java Developers"), which a
@@ -94,19 +86,10 @@ NON_ROLE_LABEL_VALUES = {
 # through to a LATER, unrelated "hiring" mention (e.g. a #Hiring hashtag at
 # the bottom of the post) instead of the real headline.
 FALLBACK_ROLE_ANCHOR_RE = re.compile(r"\bhiring\b(?:\s+for)?", re.IGNORECASE)
-# Some posts have no real line breaks at all (emoji used as the only visual
-# separator), so a "rest of line" capture can run straight into the next
-# labeled field. Stop early if another label shows up before the newline.
-NEXT_LABEL_RE = re.compile(r"\b(?:roles?|locations?|exp(?:erience)?s?|ctc|notice\s*periods?)\s*[:\-]", re.IGNORECASE)
-# A leading "." is junk ("...Java Dev") EXCEPT in ".NET" - stripping it turned
-# ".Net Developer" into "Net Developer" and defeated the .net exclusion.
-LEADING_ROLE_JUNK_RE = re.compile(r"^(?:[\s|:\-\u2013\u2014!*#]|\.(?!net\b))+", re.IGNORECASE)
-TRAILING_ROLE_JUNK_RE = re.compile(r"[\s|:\-–—!.,*]+$")
-
 # Separators include en/em dashes ("8–12 Years") - recruiters use them as
 # often as a plain hyphen, and without them those ranges were never parsed
 # at all (ceiling filter and in-band score bonus silently skipped).
-EXP_RANGE_RE = re.compile(r"(\d{1,2})\s*(?:-|–|—|to|\+)\s*(\d{1,2})?\s*\+?\s*(?:yrs?|years?)", re.IGNORECASE)
+EXP_RANGE_RE = re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d)?\s*(?:\+\s*)?(?:-|–|—|to|\+)\s*(\d{1,2})?(?:\.\d)?\s*\+?\s*(?:yrs?|years?)", re.IGNORECASE)  # also "6+ to 10 years"
 
 COMPANY_SUFFIX_RE = re.compile(
     r"\b(pvt\.?\s*ltd\.?|private\s+limited|llp|inc\.?|llc|limited|ltd\.?|corp\.?|corporation)\b",
@@ -132,6 +115,8 @@ def extract_labeled_fields(text):
             m = re.match(pattern, line, re.IGNORECASE)
             if m:
                 value = m.group(1).strip()
+                if key == "role" and not (titles.headline_title(value) or titles.is_labeled_title(value)):
+                    continue  # "Position: Full-Time": not the title; a later "Role:" line may be
                 if key == "location":
                     # Narrative posts often run a location straight into the
                     # next sentence on the same line ("Remote, India
@@ -149,76 +134,39 @@ def extract_labeled_fields(text):
     return fields
 
 
-def extract_fallback_role(text):
-    m = FALLBACK_ROLE_ANCHOR_RE.search(text)
-    if not m:
-        return None
-    line_end = text.find("\n", m.end())
-    tail = text[m.end() : line_end if line_end != -1 else len(text)]
-    next_label = NEXT_LABEL_RE.search(tail)
-    if next_label:
-        tail = tail[: next_label.start()]
-    tail = LEADING_ROLE_JUNK_RE.sub("", tail)
-    tail = TRAILING_ROLE_JUNK_RE.sub("", tail)
-    tail = tail.strip()
-    if _is_hashtag_dump(tail):
-        # Walk-in-drive / interview-announcement posts sometimes only use
-        # "hiring" inside a hashtag cluster ("#hiring #bangalore
-        # #datascientists ..."), not as a real headline - in that case
-        # there's no usable role text to extract, so drop it rather than
-        # show a hashtag string as the "role".
-        return None
-    return _tidy_sentence_role(tail)
+def _rest_of_line(text, start):
+    line_end = text.find("\n", start)
+    return text[start : line_end if line_end != -1 else len(text)], (line_end if line_end != -1 else len(text))
 
 
-ARTICLE_LEAD_RE = re.compile(r"^(?:an?|the)\s+(?:new\s+)?", re.IGNORECASE)
-# End of the first sentence, but not the period of "Sr." / "Jr."
-SENTENCE_END_RE = re.compile(r"(?<!\bSr)(?<!\bJr)(?<!\bsr)(?<!\bjr)[.!?](?:\s|$)")
-# Where a "hiring a <role> ..." sentence moves on from the title to the
-# place / client / team ("... Developer in Pune", "... Engineer for a UK client").
-ROLE_TAIL_RE = re.compile(r"\s+(?:in|at|for|while|where|who|to join)\s+", re.IGNORECASE)
-# Only unmistakable sentence verbs: plain "is"/"are" also occur in real
-# posts where the title simply runs on into the next sentence.
-SENTENCE_VERB_RE = re.compile(r"\b(?:isn't|aren't|doesn't|don't|focuses)\b", re.IGNORECASE)
-# The title runs on into a new sentence on the same line:
-# "Java Developer | 5+ Yrs We are looking for ...", "AI Engineer ValueLabs is looking for ..."
-RUNON_RE = re.compile(
-    r"(?<!\w)(?:We(?:'re| are)?|Were|Our|This|Join|Apply)(?!\w)"
-    r"|(?<!\w)[A-Z][\w.&-]*\s+(?:is|are)\s+(?:looking|hiring|seeking|expanding)"
-)
-IS_HIRING_RE = re.compile(r"\b(?:is|are)\s+(?:hiring|looking\s+for|seeking)\s+", re.IGNORECASE)
+def hiring_lines(text):
+    """The text after each of the first three "hiring" words: the rest of
+    that line, or the next line with text when nothing follows on it
+    ("#HIRING 📢" with the title on the next line)."""
+    lines = []
+    for n, m in enumerate(FALLBACK_ROLE_ANCHOR_RE.finditer(text)):
+        if n >= 3:
+            break
+        tail, line_end = _rest_of_line(text, m.end())
+        pos = line_end + 1
+        for _ in range(4):
+            if len(re.findall(r"[A-Za-z]", tail)) >= 4 or pos > len(text):
+                break
+            tail, line_end = _rest_of_line(text, pos)
+            pos = line_end + 1
+            anchor = FALLBACK_ROLE_ANCHOR_RE.search(tail)
+            if anchor:  # "We are Hiring for: Java Backend Developer" on the next line
+                tail = tail[anchor.end():]
+        if len(re.findall(r"[A-Za-z]", tail)) >= 4:
+            lines.append(tail.strip())
+    return lines
 
 
-def _tidy_sentence_role(tail):
-    """Turn what follows an anchor like "hiring"/"looking for" into a title.
-
-    Headline-style text ("Java Backend Developer | 5+ Yrs | Bangalore") is only
-    truncated. Sentence-style text ("a new Agentic AI Engineer in Chennai,
-    Tamil Nadu. Apply today ...") loses its article, and is cut at the first
-    sentence end and at the place/client clause. If what is left still reads
-    like a sentence it is not a job title (e.g. "... isn't interchangeable"),
-    so None is returned and the post is dropped as having no role.
-    """
-    # "NOW: Deloitte is hiring a Java Developer ..." -> what follows "is hiring"
-    lead = IS_HIRING_RE.search(tail)
-    if lead:
-        tail = tail[lead.end():]
-    had_article = bool(ARTICLE_LEAD_RE.match(tail))
-    tail = ARTICLE_LEAD_RE.sub("", tail)
-    end = SENTENCE_END_RE.search(tail)
-    if end:
-        tail = tail[: end.start()]
-    runon = RUNON_RE.search(tail, 1)
-    if runon:
-        tail = tail[: runon.start()]
-    if had_article or len(tail) > 60:
-        cut = ROLE_TAIL_RE.search(tail)
-        if cut:
-            tail = tail[: cut.start()]
-        tail = tail.strip()
-        if len(tail) > 45 and SENTENCE_VERB_RE.search(tail):
-            return None
-    return tail[:80] or None
+def hiring_headline(text):
+    """The first "hiring" line that is not a hashtag cloud ("#Hiring #Backend
+    #Developer ... We're hiring: Backend Engineer (Node.js)"), or None."""
+    lines = hiring_lines(text)
+    return next((l for l in lines if not titles.is_tag_cloud(l)), lines[0] if lines else None)
 
 
 MISSING_AMP_RE = re.compile(r"(?<=\s)amp;(?=\s)")
@@ -230,35 +178,82 @@ def normalize_entities(text):
     ("Java 17 amp; Java 21" -> "Java 17 & Java 21")."""
     for _ in range(2):
         text = html.unescape(text)
+    # NFKC folds "styled" Unicode letters back to plain ones: posts written as
+    # "𝗪𝗘’𝗥𝗘 𝗛𝗜𝗥𝗜𝗡𝗚 | 𝗣𝗬𝗧𝗛𝗢𝗡 𝗘𝗡𝗚𝗜𝗡𝗘𝗘𝗥 | 𝟲+ 𝗬𝗘𝗔𝗥𝗦" (mathematical bold) were
+    # invisible to every regex here, and real Bangalore jobs were dropped.
+    text = unicodedata.normalize("NFKC", text)
     return MISSING_AMP_RE.sub("&", text)
 
 
-LEADING_TAG_RE = re.compile(
-    r"^(?:job\s+alert|alert|urgent(?:ly)?(?:\s+hiring)?|hiring|opening|vacancy|immediate\s+joiners?)\s*[|:\-–—]\s*",
+COMPANY_PLACEHOLDER_RE = re.compile(
+    r"\b(?:confidential|leading|reputed|top|well[\s-]?known|mnc|clients?|undisclosed|stealth|multiple|various"
+    r"|product[\s-]based|mid[\s-]?size\w*|not\s+disclosed|tbd|n/?a|hidden|our|the\s+company)\b",
     re.IGNORECASE,
+)
+# First word of a sentence, not a company name: "We are hiring", "Our client is ..."
+NOT_COMPANY_START_RE = re.compile(
+    r"^(?:we|we're|i|i'm|our|this|it|there|here|company|team|everyone|someone|they|you|a|an|the|hiring|urgent|immediate)\b",
+    re.IGNORECASE,
+)
+COMPANY_IS_HIRING_RE = re.compile(
+    r"(?m)^[^\w\n]*([A-Z][\w&.\-]*(?:\s+[A-Z&][\w&.\-]*){0,4})\s+is\s+(?:hiring|looking\s+(?:for|to)|seeking|recruiting|expanding)\b"
+)
+# The "Feed post <poster> • 3rd+ 21h Join" header LinkedIn renders above a
+# post when it is shown as a feed item (78 historical descriptions began with it).
+FEED_HEADER_RE = re.compile(
+    r"\A\s*Feed post\b.{0,160}?\b(?:1st|2nd|3rd\+?)\s*(?:\d+\s*[mhdw]\b)?\s*(?:Follow|Join|Connect|Message)?\s*",
+    re.DOTALL,
+)
+# Same header when the poster's one-line bio sits between the degree marker
+# and the timestamp: "Feed post / Name / • 3rd+ / <bio> / 4h • / Connect / <post>".
+FEED_HEADER_BIO_RE = re.compile(
+    r"\A\s*Feed post\b.{0,300}?\b(?:1st|2nd|3rd\+?)\b.{0,400}?\b\d+\s*[mhdw]\b\s*•?\s*(?:Follow|Join|Connect|Message)\b\s*",
+    re.DOTALL,
 )
 
 
-def clean_role(role):
-    """Strip decorations from an extracted role title: leading '#', trailing
-    emoji/symbols (alert sirens, rockets), non-breaking spaces."""
-    role = role.replace(" ", " ")
-    role = LEADING_ROLE_JUNK_RE.sub("", role)
-    # "Alert | Java Developer", "Urgent Hiring: Backend Engineer" -> the title
-    role = LEADING_TAG_RE.sub("", role)
-    role = re.sub(r"[^\w)\]+#]+$", "", role)
-    return re.sub(r"\s+", " ", role).strip()
+def strip_feed_header(text):
+    """(text without the feed-post header, poster name or '')."""
+    m = FEED_HEADER_BIO_RE.match(text) or FEED_HEADER_RE.match(text)
+    if not m:
+        return text, ""
+    poster = re.sub(r"\s+", " ", m.group(0))
+    poster = re.sub(r"^\s*Feed post\s*", "", poster)
+    poster = re.split(r"\s*[•·]", poster)[0].strip()
+    return text[m.end():], poster[:60]
 
 
-def _is_hashtag_dump(text):
-    tokens = text.split()
-    if not tokens:
-        return False
-    hash_tokens = sum(1 for t in tokens if t.startswith("#"))
-    return hash_tokens >= max(2, len(tokens) // 2)
+def clean_company(value):
+    """A usable company name from a "Company:" value or an "X is hiring"
+    sentence, or '' for placeholders ("Leading MNC", "Confidential") and
+    anything that reads like a sentence rather than a name."""
+    if not value:
+        return ""
+    value = re.sub(r"[#*_]+", "", value)
+    value = re.split(r"\s+[|•]\s+|\s+-\s+|[\n,;]", value)[0]
+    value = re.sub(r"^[^\w]+|[^\w).]+$", "", value).strip()
+    if not (2 <= len(value) <= 45) or len(value.split()) > 6:
+        return ""
+    if COMPANY_PLACEHOLDER_RE.search(value) or NOT_COMPANY_START_RE.match(value) or titles.NOUN_ANYWHERE_RE.search(value):
+        return ""
+    return value
 
 
-EXP_MIN_RE = re.compile(r"(?:minimum|min\.?|at\s+least)\s+(?:of\s+)?(\d{1,2})\s*\+?\s*(?:yrs?|years?)", re.IGNORECASE)
+def company_from_text(text):
+    """"<Company> is hiring ..." near the top of a post, or ''."""
+    m = COMPANY_IS_HIRING_RE.search(text[:600])
+    if not m:
+        return ""
+    name = clean_company(m.group(1))
+    if name and re.search(rf"{re.escape(name)}\s*\n(?:\s*\n)*\s*\u2022?\s*(?:1st|2nd|3rd)", text):
+        return ""
+    return name
+
+
+HEADLINE_YEARS_RE = re.compile(
+    r"(?<![\d.])\d{1,2}(?:\.\d)?\s*\+?\s*(?:(?:-|–|—|to)\s*\d{1,2}(?:\.\d)?\s*\+?\s*)?(?:years|yrs)", re.IGNORECASE
+)
+EXP_MIN_RE = re.compile(r"(?:minimum|min\.?|at\s+least)\s+(?:of\s+)?(\d{1,2})(?:\.\d)?\s*\+?\s*(?:yrs?|years?)", re.IGNORECASE)
 # A lone "8 Years" (not part of a range): only trusted inside a labeled
 # "Experience:" value - in free text it is usually about one specific skill.
 EXP_SINGLE_RE = re.compile(r"(?<![\d.\-–—])(\d{1,2})(?:\.\d)?\s*(?:yrs?|years?)\b", re.IGNORECASE)
@@ -268,6 +263,8 @@ EXP_RANGE_UNITS_TWICE_RE = re.compile(
 EXP_UP_TO_RE = re.compile(r"up\s*to\s*(\d{1,2})\s*(?:yrs?|years?)", re.IGNORECASE)
 EXP_RELEVANT_RE = re.compile(r"\(?\s*(\d{1,2})\s*(?:yrs?|years?)\s*(?:of\s+)?relevant", re.IGNORECASE)
 EXP_MONTHS_RE = re.compile(r"\d{1,2}(?:\s*[-–—]\s*\d{1,2})?\s*months?\b", re.IGNORECASE)
+EXP_FRESHER_RE = re.compile(r"\bfreshers?\b|\bentry[\s-]?level\b|\bfresh\s+graduates?\b|\bgraduates?\s+only\b", re.IGNORECASE)
+EXP_ALSO_EXPERIENCED_RE = re.compile(r"\bexperienced\b|\band\s+(?:above|more)\b|\d\s*\+?\s*(?:yrs?|years?)", re.IGNORECASE)
 EXP_YEARS_WORD_RE = re.compile(r"\b(?:yrs?|years?)\b", re.IGNORECASE)
 
 
@@ -289,10 +286,21 @@ def experience_bands(text_or_none, labeled=False):
     m = EXP_UP_TO_RE.search(text_or_none)
     if m:  # "up to 8 years" is a ceiling, not a requirement of 8
         return [(0, int(m.group(1)))]
+    # A labeled value that STARTS with years - "10 Years (Minimum 2 Years in
+    # Agentic AI)" - is a 10-year role; the bracket is a sub-requirement. (A
+    # "Relevant" figure still wins, below.)
+    if labeled and not EXP_RELEVANT_RE.search(text_or_none):
+        lead = re.match(r"\s*(\d{1,2})(?:\.\d)?\s*(?:yrs?|years?)\b", text_or_none, re.IGNORECASE)
+        if lead:
+            return [(int(lead.group(1)), int(lead.group(1)))]
     m = EXP_MIN_RE.search(text_or_none)
     if m:
         return [(int(m.group(1)), None)]
     if labeled:
+        # "Experience: Freshers | Master's Degree" - a fresher post. But
+        # "Freshers and Experienced" welcomes both, so that one is left alone.
+        if EXP_FRESHER_RE.search(text_or_none) and not EXP_ALSO_EXPERIENCED_RE.search(text_or_none):
+            return [(0, 0)]
         if EXP_MONTHS_RE.search(text_or_none) and not EXP_YEARS_WORD_RE.search(text_or_none):
             return [(0, 0)]
         # "12 Years (8 Years Relevant)": the relevant figure is what counts
@@ -556,6 +564,13 @@ RESIDENCY_RE = re.compile(
     r"|(?:eligible|authori[sz]ed|legally\s+(?:entitled|allowed))\s+to\s+work\s+(?:in|within)\s+[^.\n]{0,30}"
     r"|\b(?:us|u\.s\.|uk|eu|canadian|european)\s+(?:citizens?|residents?|nationals?)\b[^.\n]{0,20}"
     r"|\bcitizens?\s+only\b"
+    r"|\blocals?\b(?:\s+(?:only|preferred|candidates))?|\b(?:east|west)\s+coast\b"
+    # foreign-employer hints: "EST hours", "PST", "US-based", "USD"
+    r"|\b(?:pst|pdt|est|edt|cst|cdt|mst|cet|gmt)\b(?:\s+(?:hours|time\s*zone|shift))?"
+    r"|\bu\.?s\.?[- ]based\b|\bbased\s+in\s+(?:the\s+)?(?:us|usa|uk|canada|europe)\b|\busd\b"
+    # "Pakistan Only", "USA only", "only open to candidates from Canada"
+    r"|\b(?:pakistan|bangladesh|sri\s+lanka|nepal|philippines|usa?|u\.s\.a?|uk|canada|europe|eu|emea|germany|australia|uae|dubai|singapore|latam)\s+only\b"
+    r"|only\s+(?:open\s+to|for)\s+(?:candidates\s+|applicants\s+)?(?:from|in|based\s+in|residing\s+in|located\s+in)\s+[^.\n]{0,25}"
     r"|remote\s+(?:only\s+)?(?:within|in|across|from)\s+(?:the\s+)?"
     r"(?:europe|eu|emea|usa?|u\.s\.a?|uk|canada|north\s+america|latam|latin\s+america|apac|germany|australia)\b"
     r"|(?:no|without)\s+visa\s+sponsorship|visa\s+sponsorship\s+(?:is\s+)?not\s+(?:available|provided)"
@@ -620,11 +635,19 @@ def strip_diacritics(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 
+def names_indian_place(value):
+    plain = strip_diacritics(value.lower())
+    return any(rx.search(plain) for rx in STATE_REGEXES.values())
+
+
 def extract_locations(location, text_lower, is_wfh_overseas):
     if is_wfh_overseas:
         return [OVERSEAS_REMOTE]
     haystack = strip_diacritics(f"{location} {text_lower}")
-    found = [state for state, rx in STATE_REGEXES.items() if rx.search(haystack)]
+    label = strip_diacritics(location.lower())
+    no_tags = re.sub(r"#\w+", " ", haystack)
+    found = [state for state, rx in STATE_REGEXES.items() if rx.search(label)]
+    found += [state for state, rx in STATE_REGEXES.items() if state not in found and rx.search(no_tags)]
     if not found:
         found = [state for state, rx in STATE_HASHTAG_REGEXES.items() if rx.search(haystack)]
     if found:
@@ -636,6 +659,17 @@ def extract_locations(location, text_lower, is_wfh_overseas):
     return ["Other"]
 
 
+SENIORITY_WORDS = {"senior", "sr", "junior", "jr", "mid", "level", "experienced", "urgent", "hiring", "immediate"}
+
+
+def title_core(role):
+    """What a title names, without seniority and the place/years/tech add-ons:
+    "Senior Java Backend Developer | 4+ Yrs | Pune" -> "java backend developer"."""
+    first = re.split(r"\s*[|(\[\u00b7,]|\s[-\u2013\u2014]\s", (role or "").lower())[0]
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9+#]+", first)]
+    return " ".join(w for w in words if w not in SENIORITY_WORDS)
+
+
 def dedupe_signature(post):
     """A cross-run identity for 'the same job opening', as opposed to 'the
     same scraped post' (which is what the urn/content-hash tracks). Used to
@@ -644,9 +678,20 @@ def dedupe_signature(post):
     scan.py's reported.json handling.
     """
     email = (post.get("email") or "").strip().lower()
+    role = (post.get("role") or "").strip().lower()[:40]
+    core = title_core(role)
+    # A recruiter uses one email for many openings: the same email with a
+    # different title is a different job (two fitting jobs were hidden on
+    # 2026-12-12 because the same agency's other opening was shown a week before).
     if email:
-        return f"email:{email}"
-    return f"role:{normalize_company(post.get('company') or '')}:{(post.get('role') or '').strip().lower()[:40]}"
+        return f"email:{email}|{core}"
+    company = normalize_company(post.get("company") or "")
+    if company:
+        return f"role:{company}:{core}"
+    # Neither: the title alone is not an identity (every unnamed "Senior Java
+    # Developer" would collapse into one), so only the same text is a repost.
+    words = re.sub(r"[^a-z0-9]+", "", (post.get("description") or post.get("text") or "").lower())
+    return f"text:{hashlib.sha1(words[:400].encode()).hexdigest()}" if words else f"role::{role}"
 
 
 def score_post(text_lower, fields, config):
@@ -665,7 +710,26 @@ def score_post(text_lower, fields, config):
     return score
 
 
-PERMALINK_RE = re.compile(r"lnkd\.in/p/|linkedin\.com/(?:posts/|feed/update/)", re.IGNORECASE)
+# Location values that are fine without naming an Indian city.
+LOCATION_OPEN_RE = re.compile(r"india|\bpan\b|remote|anywhere|wfh|work\s+from|multiple|hybrid", re.IGNORECASE)
+
+# Phrases that keep a post foreign even when its "Location:" names an Indian city.
+STRICT_FOREIGN_RE = re.compile(
+    r"\b(?:usa only|us only|us citizens?|us[- ]based|green card|gc only|must be (?:located|based|resident) in)\b",
+    re.IGNORECASE,
+)
+
+US_STATE_CODES = (
+    "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND"
+    "|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC"
+)
+# "Birmingham, AL" / "New York, NY" / "Raleigh, NC (Hybrid)": a capitalised city, a comma, a US state code.
+US_CITY_STATE_RE = re.compile(r"\b[A-Z][a-z]+(?:\s[A-Z][a-z]+)?,\s*(?:" + US_STATE_CODES + r")\b(?![a-z])")
+
+PERMALINK_RE = re.compile(
+    r"lnkd\.in/p/|linkedin\.com/(?:posts/|feed/update/)|highlightedUpdateUrn=urn(?:%3A|:)li(?:%3A|:)activity",
+    re.IGNORECASE,
+)
 
 
 def is_permalink(url):
@@ -674,7 +738,18 @@ def is_permalink(url):
     return bool(url and PERMALINK_RE.search(url))
 
 
-def merge_duplicates(posts):
+def audit_row(reason, detail, post_url, text):
+    """One line of dropped_<time>.csv. Line breaks are kept as " ¶ " so a
+    replay sees the same structure."""
+    return {
+        "reason": reason,
+        "detail": str(detail)[:80],
+        "post_url": post_url or "",
+        "text": re.sub(r"[ \t]+", " ", re.sub(r"\s*\n\s*", " ¶ ", text or ""))[:900],
+    }
+
+
+def merge_duplicates(posts, dropped=None):
     """Merge posts that are the same job reposted by different people.
 
     Prefers the contact email as the merge key when present - confirmed
@@ -695,6 +770,8 @@ def merge_duplicates(posts):
             order.append(key)
         else:
             groups[key]["_urls"].append(p.get("post_url"))
+            if dropped is not None:
+                dropped.append(audit_row("merged_duplicate", f"same as {groups[key].get('role', '')!r}", p.get("post_url"), p.get("description")))
             # A repost may be the one whose permalink was captured; don't
             # lose it just because another copy came first.
             if is_permalink(p.get("post_url")) and not is_permalink(groups[key].get("post_url")):
@@ -715,13 +792,69 @@ def merge_duplicates(posts):
     return merged
 
 
-def process_posts(raw_posts, config, quiet=False):
+TITLE_GUESSED = "title was read from the post text - confirm the role"
+
+
+def resolve_role(labeled_role, text, is_tech=titles.TECH_RE.search):
+    """(job title, the headline it came from, reasons to double-check it).
+
+    The title is read from the "Role:" line, else from the line after the first
+    "hiring" (see titles.headline_title). A "Role:" value naming only the
+    technology ("Role: Java Full Stack") is used as it is. Otherwise - or when
+    the headline title says little ("Developers") - the best job-noun phrase
+    anywhere in the post is used, and the post is flagged."""
+    hiring = hiring_headline(text) or ""
+    sources = ([labeled_role] if labeled_role else []) + [hiring]
+    vague = ""
+    for i, headline in enumerate(sources):
+        title = titles.headline_title(headline, is_tech)
+        if len(title.split()) > 1:
+            return title, headline, []
+        vague = vague or title
+        if i == 0 and labeled_role and titles.is_labeled_title(labeled_role):
+            return titles.headline_phrase(labeled_role, is_tech), labeled_role, []
+    headline = sources[0]
+    phrase = titles.headline_phrase(headline, is_tech)
+    found = titles.find_title(text)
+    if found and not (titles.is_weak_title(found) and (titles.is_tech_headline(phrase) or vague)):
+        return found, headline, [TITLE_GUESSED]
+    if titles.is_tech_headline(phrase):
+        return phrase, headline, ["no job title stated"]
+    if vague:
+        return vague, headline, ["title says little - confirm the role"]
+    return "", headline, []
+
+
+# "Follow <name> for more job openings, internships and career updates": about
+# the poster's feed, not about this job, so keyword exclusions must not see it.
+PROMO_FOOTER_RE = re.compile(r"\b(?:follow|subscribe|join)\b[^\n]{0,80}?\bfor\s+(?:more|daily|latest|regular)\b[^\n]*", re.IGNORECASE)
+
+
+def process_posts(raw_posts, config, quiet=False, dropped=None):
     """Filter, extract structured fields from, and score a list of raw
     scraped posts (each a dict with at least 'text', 'company', 'post_url',
     'urn', 'age'). Returns the surviving posts, deduped by company+role.
     quiet=True skips the summary log line (used for mid-scan probing).
+    dropped, if a list, receives one dict per dropped post (reason, post_url,
+    first 400 chars of text) so a day's drops can be audited afterwards.
     """
     exclude_keywords = config.get("exclude_keywords", [])
+    role_words_re = build_loose_terms_regex(config.get("exclude_role_words", []))
+    # Free-form patterns (job-seeker self-descriptions etc.) from exclude_regex.
+    regex_list = config.get("exclude_regex", [])
+    exclude_regex_re = re.compile("|".join(f"(?:{p})" for p in regex_list), re.IGNORECASE) if regex_list else None
+    # Terms that must START a word but may continue: "#W2Contract", "C2C/W2"
+    # match, "PVW2" (a job code) does not.
+    start_words = config.get("exclude_word_start", [])
+    exclude_start_re = (
+        re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w.lower()) for w in start_words) + r")")
+        if start_words else None
+    )
+    whole_words = config.get("exclude_whole_words", [])
+    exclude_words_re = (
+        re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w.lower()) for w in whole_words) + r")(?![a-z0-9])")
+        if whole_words else None
+    )
     exclude_role_prefixes = config.get("exclude_role_prefixes", [])
     exp_cfg = config.get("experience", {})
     foreign_signals = config.get("foreign_country_signals", FOREIGN_COUNTRY_SIGNALS)
@@ -732,55 +865,107 @@ def process_posts(raw_posts, config, quiet=False):
     scam_re = build_terms_regex(scam_signals)
     role_excl_re = build_loose_terms_regex(config.get("exclude_role_keywords", []))
     role_keep_re = build_loose_terms_regex(config.get("role_keep_keywords", []))
+    # Words after a job title that stay part of it: technologies and the
+    # role words the filters below look for ("Java Developer (React)").
+    title_words_re = build_loose_terms_regex(
+        config.get("exclude_role_keywords", []) + config.get("role_keep_keywords", []) + config.get("exclude_role_words", [])
+    )
+
+    def is_title_word(piece):
+        return bool(titles.TECH_RE.search(piece) or (title_words_re and title_words_re.search(piece)))
 
     drop_reasons = Counter()
+
+    def _drop(reason, detail=""):
+        """Count a dropped post and, if the caller wants an audit trail,
+        keep what was dropped, why, and the exact trigger - the keyword,
+        number or signal that fired (`post` is the loop variable below)."""
+        drop_reasons[reason] += 1
+        if dropped is not None:
+            dropped.append(audit_row(reason, detail, post.get("post_url"), post.get("text")))
     results = []
     for post in raw_posts:
         # Posts routinely carry literal "&amp;" etc. (238 of 1,287 stored
         # rows did) - decode before any extraction so roles/descriptions read
         # correctly.
         text = normalize_entities(post.get("text", "") or "")
-        text_lower = text.lower()
+        text, posted_by = strip_feed_header(text)
+        text_lower = text.lower().replace("’", "'")  # curly apostrophe -> "I'm" matches
+        job_text = PROMO_FOOTER_RE.sub(" ", text_lower)
 
-        if any(kw.lower() in text_lower for kw in exclude_keywords):
-            drop_reasons["exclude_keyword"] += 1
+        excluded_term = next((kw for kw in exclude_keywords if kw.lower() in job_text), None)
+        if not excluded_term and exclude_regex_re:
+            hit = exclude_regex_re.search(job_text)
+            excluded_term = hit.group(0) if hit else None
+        if not excluded_term and exclude_words_re:
+            hit = exclude_words_re.search(job_text)
+            excluded_term = hit.group(0) if hit else None
+        if not excluded_term and exclude_start_re:
+            hit = exclude_start_re.search(job_text)
+            excluded_term = hit.group(0) if hit else None
+        if excluded_term:
+            _drop("exclude_keyword", excluded_term)
             continue
 
-        if scam_re and scam_re.search(text_lower):
-            drop_reasons["scam_pattern"] += 1
+        scam_hit = scam_re.search(text_lower) if scam_re else None
+        if scam_hit:
+            _drop("scam_pattern", scam_hit.group(0))
             continue
 
         fields = extract_labeled_fields(text)
         labeled_role = fields.get("role")
-        if labeled_role and labeled_role.strip().lower() in NON_ROLE_LABEL_VALUES:
-            # "Position: Full-Time" means employment type, not job title -
-            # some posts use "Position"/"Role" for that instead of the
-            # title, which lives elsewhere (often markdown-style emphasis,
-            # not a labeled line). Fall through to the freeform extractor.
-            labeled_role = None
-        role = clean_role((labeled_role or extract_fallback_role(text) or "").strip())
+        role, headline, role_checks = resolve_role(labeled_role, text, is_title_word)
         if not role:
-            drop_reasons["no_role_found"] += 1
+            _drop("no_role_found")
             continue
+        missing = titles.missing_ad_signals(text)
+        if len(missing) >= 2:
+            # No title in a "Role:" line or a headline, and little that looks
+            # like a job ad: an article or a networking post.
+            if role_checks:
+                _drop("not_a_job_ad", f"{role[:40]!r}, lacks {', '.join(missing)}")
+                continue
+            role_checks.append(f"few job-ad details (lacks {', '.join(missing)})")
+        # The role filters read the title and the short labels of its headline
+        # ("MCP DEVELOPER | REMOTE | FRESHERS WELCOME"), and only when the post
+        # states its title: a title guessed from the body may be one of several
+        # roles listed, and the post is shown under "Check first" instead.
+        stated = TITLE_GUESSED not in role_checks
+        role_text = f"{role} | {titles.headline_labels(headline)}" if stated else ""
 
         # Role-title stack filter: exclude_role_prefixes only sees the START
         # of the title, so "Sr. Backend .NET Developer" slipped through.
         # A role naming an off-stack tech is dropped unless it ALSO names
         # something on-stack ("Java + Angular" stays).
-        if role_excl_re and role_excl_re.search(role) and not (role_keep_re and role_keep_re.search(role)):
-            drop_reasons["stack_mismatch"] += 1
+        if role_excl_re and role_excl_re.search(role_text) and not (role_keep_re and role_keep_re.search(role_text)):
+            _drop("stack_mismatch", role_excl_re.search(role_text).group(0))
             continue
 
-        if any(role.lower().startswith(p.lower()) for p in exclude_role_prefixes):
-            drop_reasons["excluded_role_prefix"] += 1
+        role_word_hit = role_words_re.search(role_text) if role_words_re else None
+        if role_word_hit:
+            where = "" if role_word_hit.group(0) in role else "the headline of "
+            _drop("excluded_role_word", f"{role_word_hit.group(0)} in {where}{role!r}")
             continue
 
+        prefix_hit = next((p for p in exclude_role_prefixes if stated and role.lower().startswith(p.lower())), None)
+        if prefix_hit:
+            _drop("excluded_role_prefix", f"{prefix_hit!r} in {role!r}")
+            continue
+
+        # No "Experience:" line, but the headline states the years ("Tech Lead -
+        # 15 Years exp in IT"): that is the role's requirement, not a smaller
+        # figure found further down ("including 2-3 years building agents").
+        if not fields.get("experience"):
+            headline = next((l for l in text.splitlines() if l.strip()), "")
+            hm = HEADLINE_YEARS_RE.search(headline)
+            if hm:
+                fields["experience"] = hm.group(0)
         exp_labeled = bool(fields.get("experience"))
         exp_lo, exp_hi = parse_experience_years(fields.get("experience") or text, exp_labeled)
         max_years = exp_cfg.get("max_years")
         min_years = exp_cfg.get("min_years")
         if exp_lo is not None and max_years is not None and exp_lo > max_years:
-            drop_reasons["experience_too_high"] += 1
+            _drop("experience_too_high", f"{exp_lo}+ from {'label' if exp_labeled else 'text'}: {(fields.get('experience') or '')[:30]}")
             continue
         # Floor check uses the band's upper end, not its lower end: a "2-5
         # yrs" post still overlaps an acceptable band and should survive,
@@ -792,43 +977,80 @@ def process_posts(raw_posts, config, quiet=False):
         if min_years is not None:
             bands = experience_bands(fields.get("experience") or text, exp_labeled)
             if bands and all(hi is not None and hi < min_years for _lo, hi in bands):
-                drop_reasons["experience_too_low"] += 1
+                _drop("experience_too_low", f"bands {bands}")
                 continue
 
         location = fields.get("location", "")
         loc_haystack = f"{location} {text_lower}"
-        is_foreign = bool(foreign_re and foreign_re.search(loc_haystack))
+        foreign_hit = foreign_re.search(loc_haystack) if foreign_re else None
+        is_foreign = bool(foreign_hit)
+        foreign_detail = foreign_hit.group(0) if foreign_hit else ""
+        if is_foreign and foreign_re:
+            # India is an option when the "Location:" line names an Indian city
+            # (also "Chennai | New Jersey"), or - with no Location line - the
+            # headline does and names nothing foreign ("hiring for Bangalore
+            # ... for my USA connections, ..."). A foreign country mentioned
+            # elsewhere then doesn't make it a foreign job. US-only wording wins.
+            if location:
+                india_option = names_indian_place(location) or bool(re.search(r"\bindia\b", location, re.IGNORECASE))
+            else:
+                head = " ".join([l for l in text.splitlines() if l.strip()][:3])[:220]
+                india_option = names_indian_place(head) and not foreign_re.search(head)
+            if india_option and not STRICT_FOREIGN_RE.search(loc_haystack):
+                is_foreign = False
         if not is_foreign and weak_foreign_re and weak_foreign_re.search(loc_haystack):
             # US city/state names double as company names on real India
             # posts (Texas Instruments, Boston Consulting Group) - only
             # foreign if there's no Indian city/state to anchor the post.
             plain = strip_diacritics(loc_haystack)
             is_foreign = not any(rx.search(plain) for rx in STATE_REGEXES.values())
+            foreign_detail = f"weak:{weak_foreign_re.search(loc_haystack).group(0)}"
+        if not is_foreign and US_CITY_STATE_RE.search(f"{location} {text}"):
+            # "Birmingham, AL", "Raleigh, NC": a US address. Same rule as the
+            # weak signals: only foreign if no Indian city anchors the post
+            # (so "Chennai, TN" - Tamil Nadu - is not read as Tennessee).
+            plain = strip_diacritics(loc_haystack)
+            is_foreign = not any(rx.search(plain) for rx in STATE_REGEXES.values())
+            foreign_detail = f"us-address:{US_CITY_STATE_RE.search(f'{location} {text}').group(0)}"
         is_wfh_overseas = is_foreign and (
             is_foreign_post_wfh(loc_haystack)
             or (allow_foreign_remote and is_remote_post(loc_haystack))
         )
         if is_foreign and not is_wfh_overseas:
-            drop_reasons["foreign_not_wfh"] += 1
+            _drop("foreign_not_wfh", foreign_detail)
             continue
 
         locations = extract_locations(location, text_lower, is_wfh_overseas)
         if locations == ["Other"]:
-            drop_reasons["no_location_signal"] += 1
+            _drop("no_location_signal")
             continue
 
+        if location and not is_foreign and not names_indian_place(location) and not LOCATION_OPEN_RE.search(location):
+            role_checks.append(f"location says '{location[:60]}' - not a recognised Indian place")
+
         enriched = dict(post)
+        enriched["check"] = "; ".join(role_checks)
         enriched["role"] = role
-        company = post.get("company") or fields.get("company")
+        # Order: company page the post was tagged with, a "Company:" line,
+        # the contact email's domain, then "<Company> is hiring ...".
+        company = post.get("company") or clean_company(fields.get("company"))
         if not company:
             company = company_from_email(fields.get("email"))
             if company:
                 enriched["company_inferred"] = True
+        if not company:
+            company = company_from_text(text)
         enriched["company"] = company
+        if posted_by:
+            enriched["posted_by"] = posted_by
         enriched["location"] = location
         enriched["locations"] = locations
         if is_foreign:
             enriched["overseas_remote"] = True
+            enriched["remote_restriction"] = find_remote_restriction(text)
+        elif locations == ["Remote"]:
+            # "Remote" with no Indian city and no foreign country named can
+            # still be a foreign employer ("EST hours", "US-based", USD pay).
             enriched["remote_restriction"] = find_remote_restriction(text)
         experience = fields.get("experience", "")
         if not experience:
@@ -847,7 +1069,7 @@ def process_posts(raw_posts, config, quiet=False):
         enriched["score"] = score_post(text_lower, fields, config)
         results.append(enriched)
 
-    merged = merge_duplicates(results)
+    merged = merge_duplicates(results, dropped)
     if raw_posts and not quiet:
         logging.info(
             "classify: %d raw -> %d kept (%d merged into existing) -> %d after dedup. Dropped: %s",

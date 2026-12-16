@@ -84,6 +84,7 @@ COMMUNITY_HOSTS = (
 # sign-ups - seen repeatedly in this tool's scraped data. Not a direct apply.
 AGGREGATOR_HOSTS = (
     "jobsrmine.com", "prepintro.com", "hireeing.com", "reffido.com",
+    "careerdhundo.in", "medium.com",  # job-blog / article pages that repost listings
 )
 CAREERS_HINT_RE = re.compile(r"(career|jobs?|apply|opening|vacanc|join-?us|recruit|hiring)", re.IGNORECASE)
 
